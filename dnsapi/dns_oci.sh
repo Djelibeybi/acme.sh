@@ -1,8 +1,11 @@
 #!/usr/bin/env sh
 # shellcheck disable=SC2034
 dns_oci_info='Oracle Cloud Infrastructure (OCI)
- If OCI CLI configuration file ~/.oci/config has a DEFAULT profile then it will be used.
-Site: Cloud.Oracle.com
+ Resource principal auth is selected automatically when OCI_RESOURCE_PRINCIPAL_VERSION=2.2.
+ API-key auth from OCI CLI config or OCI_CLI_* values is used otherwise.
+ delegated subzones are supported by selecting the most-specific accessible zone.
+ DNS policy must allow zone read and TXT record write, for example "read dns-zones" and "use dns-records".
+Site: cloud.oracle.com
 Docs: github.com/acmesh-official/acme.sh/wiki/How-to-use-Oracle-Cloud-Infrastructure-DNS
 Options:
  OCI_CLI_TENANCY OCID of tenancy that contains the target DNS zone. Optional.
@@ -10,25 +13,32 @@ Options:
  OCI_CLI_REGION Should point to the tenancy home region. Optional.
  OCI_CLI_KEY_FILE Path to private API signing key file in PEM format. Optional.
  OCI_CLI_KEY The private API signing key in PEM format. Optional.
+ OCI_RESOURCE_PRINCIPAL_VERSION Must be 2.2 for resource principal auth. Optional.
+ OCI_RESOURCE_PRINCIPAL_RPST Path to RPST file or inline RPST value. Optional.
+ OCI_RESOURCE_PRINCIPAL_PRIVATE_PEM Path to private PEM file or inline PEM value. Optional.
+ OCI_RESOURCE_PRINCIPAL_REGION Region for resource principal DNS requests. Optional.
+ OCI_RESOURCE_PRINCIPAL_PRIVATE_PEM_PASSPHRASE Path to passphrase file or inline passphrase value. Optional.
 Issues: github.com/acmesh-official/acme.sh/issues/3540
 Author: Avi Miller <me@dje.li>
 '
 
 # Copyright (c) 2021, Oracle and/or its affiliates
+# Copyright (c) 2026, Avi Miller <me@dje.li>
 #
-# The plugin will automatically use the default profile from an OCI SDK and CLI
-# configuration file, if it exists.
+# API-key auth will automatically use the default profile from an OCI SDK and
+# CLI configuration file, if it exists.
 #
 # Alternatively, set the following environment variables:
 # - OCI_CLI_TENANCY : OCID of tenancy that contains the target DNS zone
 # - OCI_CLI_USER    : OCID of user with permission to add/remove records from zones
 # - OCI_CLI_REGION  : Should point to the tenancy home region
 #
-# One of the following two variables is required:
+# For API-key auth, one of the following two variables is required:
 # - OCI_CLI_KEY_FILE: Path to private API signing key file in PEM format; or
 # - OCI_CLI_KEY     : The private API signing key in PEM format
 #
-# NOTE: using an encrypted private key that needs a passphrase is not supported.
+# Resource principal auth is selected when OCI_RESOURCE_PRINCIPAL_VERSION=2.2,
+# using the configured RPST, private PEM, region, and optional passphrase.
 #
 
 dns_oci_add() {
@@ -80,13 +90,24 @@ dns_oci_rm() {
 }
 
 ####################  Private functions below ##################################
-_get_oci_zone() {
+_oci_auth_mode=""
+_oci_resource_principal_auth_error=""
+_oci_rp_rpst=""
+_oci_rp_private_pem=""
+_oci_rp_private_pem_passphrase=""
+_oci_rp_region=""
 
-  if ! _oci_config; then
+_get_oci_zone() {
+  _oci_resource_principal_auth_error=""
+
+  if ! _oci_select_auth; then
     return 1
   fi
 
   if ! _get_zone "$_fqdn"; then
+    if [ "$_oci_resource_principal_auth_error" ]; then
+      return 1
+    fi
     if [ "$_oci_zone_lookup_authz_error" ]; then
       return 1
     fi
@@ -97,6 +118,124 @@ _get_oci_zone() {
 
   return 0
 
+}
+
+_oci_select_auth() {
+  _oci_auth_mode=""
+
+  if _oci_resource_principal_requested; then
+    _oci_auth_mode="resource_principal"
+    return 0
+  fi
+
+  if _oci_config; then
+    _oci_auth_mode="api_key"
+    return 0
+  fi
+
+  _oci_report_api_key_auth_missing
+
+  _oci_report_resource_principal_auth_missing
+  return 1
+}
+
+_oci_report_api_key_auth_missing() {
+  _oci_missing_api_key_fields=""
+
+  [ -z "$OCI_CLI_TENANCY" ] && _oci_missing_api_key_fields="${_oci_missing_api_key_fields} OCI_CLI_TENANCY"
+  [ -z "$OCI_CLI_USER" ] && _oci_missing_api_key_fields="${_oci_missing_api_key_fields} OCI_CLI_USER"
+  [ -z "$OCI_CLI_REGION" ] && _oci_missing_api_key_fields="${_oci_missing_api_key_fields} OCI_CLI_REGION"
+  if [ -z "$OCI_CLI_KEY_FILE" ] && [ -z "$OCI_CLI_KEY" ]; then
+    _oci_missing_api_key_fields="${_oci_missing_api_key_fields} OCI_CLI_KEY_FILE or OCI_CLI_KEY"
+  fi
+
+  if [ "$_oci_missing_api_key_fields" ]; then
+    _oci_missing_api_key_fields=$(printf "%s" "$_oci_missing_api_key_fields" | sed 's/^ //')
+    _err "Error: OCI API-key authentication is incomplete. Missing: $_oci_missing_api_key_fields."
+  fi
+}
+
+_oci_resource_principal_requested() {
+  [ "$OCI_RESOURCE_PRINCIPAL_VERSION" = "2.2" ]
+}
+
+_oci_report_resource_principal_auth_missing() {
+  _oci_missing_resource_principal_fields=""
+
+  [ "$OCI_RESOURCE_PRINCIPAL_VERSION" != "2.2" ] && _oci_missing_resource_principal_fields="${_oci_missing_resource_principal_fields} OCI_RESOURCE_PRINCIPAL_VERSION=2.2"
+  [ -z "$OCI_RESOURCE_PRINCIPAL_RPST" ] && _oci_missing_resource_principal_fields="${_oci_missing_resource_principal_fields} OCI_RESOURCE_PRINCIPAL_RPST"
+  [ -z "$OCI_RESOURCE_PRINCIPAL_PRIVATE_PEM" ] && _oci_missing_resource_principal_fields="${_oci_missing_resource_principal_fields} OCI_RESOURCE_PRINCIPAL_PRIVATE_PEM"
+  [ -z "$OCI_RESOURCE_PRINCIPAL_REGION" ] && _oci_missing_resource_principal_fields="${_oci_missing_resource_principal_fields} OCI_RESOURCE_PRINCIPAL_REGION"
+
+  if [ "$_oci_missing_resource_principal_fields" ]; then
+    _oci_missing_resource_principal_fields=$(printf "%s" "$_oci_missing_resource_principal_fields" | sed 's/^ //')
+    _err "Error: OCI resource principal authentication is incomplete. Missing: $_oci_missing_resource_principal_fields."
+  fi
+}
+
+_oci_reset_resource_principal_material() {
+  _oci_rp_rpst=""
+  _oci_rp_private_pem=""
+  _oci_rp_private_pem_passphrase=""
+  _oci_rp_region=""
+}
+
+_oci_read_resource_principal_value() {
+  _oci_rp_env_name="$1"
+  _oci_rp_required="${2:-}"
+
+  eval "_oci_rp_env_value=\${$_oci_rp_env_name:-}"
+
+  if [ -z "$_oci_rp_env_value" ]; then
+    if [ "$_oci_rp_required" = "required" ]; then
+      _err "Error: OCI resource principal material $_oci_rp_env_name missing."
+      return 1
+    fi
+    return 0
+  fi
+
+  if [ -f "$_oci_rp_env_value" ]; then
+    if ! _oci_rp_file_value=$(cat "$_oci_rp_env_value" 2>/dev/null); then
+      _err "Error: OCI resource principal material $_oci_rp_env_name unreadable."
+      return 1
+    fi
+    printf "%s" "$_oci_rp_file_value"
+    return 0
+  fi
+
+  printf "%s" "$_oci_rp_env_value"
+}
+
+_oci_load_resource_principal_material() {
+  _oci_reset_resource_principal_material
+
+  if [ "$OCI_RESOURCE_PRINCIPAL_VERSION" != "2.2" ]; then
+    _err "Error: OCI resource principal material OCI_RESOURCE_PRINCIPAL_VERSION=2.2 unsupported."
+    return 1
+  fi
+
+  if [ -z "$OCI_RESOURCE_PRINCIPAL_REGION" ]; then
+    _err "Error: OCI resource principal material OCI_RESOURCE_PRINCIPAL_REGION missing."
+    return 1
+  fi
+
+  if ! _oci_rp_rpst="$(_oci_read_resource_principal_value OCI_RESOURCE_PRINCIPAL_RPST required)"; then
+    _oci_reset_resource_principal_material
+    return 1
+  fi
+
+  if ! _oci_rp_private_pem="$(_oci_read_resource_principal_value OCI_RESOURCE_PRINCIPAL_PRIVATE_PEM required)"; then
+    _oci_reset_resource_principal_material
+    return 1
+  fi
+
+  if ! _oci_rp_private_pem_passphrase="$(_oci_read_resource_principal_value OCI_RESOURCE_PRINCIPAL_PRIVATE_PEM_PASSPHRASE optional)"; then
+    _oci_reset_resource_principal_material
+    return 1
+  fi
+
+  _oci_rp_region="$OCI_RESOURCE_PRINCIPAL_REGION"
+  return 0
 }
 
 _oci_strip_quotes() {
@@ -237,6 +376,11 @@ _get_zone() {
     fi
 
     _oci_zone_response=$(_signed_request "GET" "/20180115/zones/$h")
+    _oci_signed_status="$?"
+    if [ "$_oci_signed_status" != "0" ] && [ "$_oci_auth_mode" = "resource_principal" ]; then
+      _oci_resource_principal_auth_error=1
+      return 1
+    fi
 
     _domain_id=$(_oci_json_string "id" "$_oci_zone_response")
     if [ "$_domain_id" ]; then
@@ -338,6 +482,15 @@ _fingerprint() {
 }
 
 _signed_request() {
+  if [ "$_oci_auth_mode" = "resource_principal" ]; then
+    _signed_request_resource_principal "$@"
+    return $?
+  fi
+
+  _signed_request_api_key "$@"
+}
+
+_signed_request_api_key() {
 
   _sig_method="$1"
   _sig_target="$2"
@@ -407,6 +560,118 @@ _signed_request() {
   printf "%s" "$_return"
   return $_ret
 
+}
+
+_signed_request_resource_principal() {
+  _sig_method="$1"
+  _sig_target="$2"
+  _sig_body="$3"
+  _return_field="$4"
+
+  if ! _oci_load_resource_principal_material; then
+    _oci_resource_principal_auth_error=1
+    return 1
+  fi
+
+  _sig_host="dns.$_oci_rp_region.oraclecloud.com"
+  _sig_keyId="ST\$$_oci_rp_rpst"
+  _sig_alg="rsa-sha256"
+  _sig_version="1"
+  _sig_now="$(LC_ALL=C \date -u "+%a, %d %h %Y %H:%M:%S GMT")"
+
+  _request_method=$(printf %s "$_sig_method" | _lower_case)
+  _curl_method=$(printf %s "$_sig_method" | _upper_case)
+
+  _request_target="(request-target): $_request_method $_sig_target"
+  _date_header="date: $_sig_now"
+  _host_header="host: $_sig_host"
+
+  _string_to_sign="$_request_target\n$_date_header\n$_host_header"
+  _sig_headers="(request-target) date host"
+
+  if [ "$_sig_body" ]; then
+    _secure_debug3 _sig_body "$_sig_body"
+    _sig_body_sha256="x-content-sha256: $(printf %s "$_sig_body" | _digest sha256)"
+    _sig_body_type="content-type: application/json"
+    _sig_body_length="content-length: ${#_sig_body}"
+    _string_to_sign="$_string_to_sign\n$_sig_body_sha256\n$_sig_body_type\n$_sig_body_length"
+    _sig_headers="$_sig_headers x-content-sha256 content-type content-length"
+  fi
+
+  _tmp_file=$(_mktemp)
+  _sign_status=1
+  if [ -f "$_tmp_file" ]; then
+    printf '%s' "$_oci_rp_private_pem" >"$_tmp_file"
+    _signature=$(printf '%b' "$_string_to_sign" | _oci_sign_with_private_key_file "$_tmp_file" sha256)
+    _sign_status="$?"
+    _signature=$(printf '%s' "$_signature" | tr -d '\r\n')
+    rm -f "$_tmp_file"
+  fi
+
+  if [ "$_sign_status" != "0" ] || [ -z "$_signature" ]; then
+    _oci_resource_principal_auth_error=1
+    if [ "$_oci_rp_private_pem_passphrase" ]; then
+      _err "Error: OCI resource principal signing failed for OCI_RESOURCE_PRINCIPAL_PRIVATE_PEM_PASSPHRASE."
+    else
+      _err "Error: OCI resource principal signing failed."
+    fi
+    _oci_reset_resource_principal_material
+    return 1
+  fi
+
+  _signed_header=$(printf 'Authorization: Signature version="%s",keyId="%s",algorithm="%s",headers="%s",signature="%s"' "$_sig_version" "$_sig_keyId" "$_sig_alg" "$_sig_headers" "$_signature")
+  _secure_debug3 _string_to_sign "$_string_to_sign"
+  _secure_debug3 _signed_header "$_signed_header"
+
+  if [ "$_curl_method" = "GET" ]; then
+    export _H1="$_date_header"
+    export _H2="$_signed_header"
+    _response="$(_get "https://${_sig_host}${_sig_target}")"
+  elif [ "$_curl_method" = "PATCH" ]; then
+    export _H1="$_date_header"
+    # shellcheck disable=SC2090
+    export _H2="$_sig_body_sha256"
+    export _H3="$_sig_body_type"
+    export _H4="$_sig_body_length"
+    # shellcheck disable=SC2090
+    export _H5="$_signed_header"
+    _response="$(_post "$_sig_body" "https://${_sig_host}${_sig_target}" "" "PATCH")"
+  else
+    _err "Unable to process method: $_curl_method."
+  fi
+
+  _ret="$?"
+  if [ "$_return_field" ]; then
+    _response="$(echo "$_response" | sed 's/\\\"//g')"
+    _return=$(echo "${_response}" | _egrep_o "\"$_return_field\"\\s*:\\s*\"[^\"]*\"" | _head_n 1 | cut -d : -f 2 | tr -d "\"")
+  else
+    _return="$_response"
+  fi
+
+  _oci_reset_resource_principal_material
+  printf "%s" "$_return"
+  return $_ret
+}
+
+_oci_sign_with_private_key_file() {
+  _oci_sign_key_file="$1"
+  _oci_sign_alg="$2"
+
+  if [ -z "$_oci_rp_private_pem_passphrase" ]; then
+    _sign "$_oci_sign_key_file" "$_oci_sign_alg"
+    return $?
+  fi
+
+  _oci_passphrase_file=$(_mktemp)
+  if [ ! -f "$_oci_passphrase_file" ]; then
+    return 1
+  fi
+
+  printf '%s' "$_oci_rp_private_pem_passphrase" >"$_oci_passphrase_file"
+  _sign "$_oci_sign_key_file" "$_oci_sign_alg" "$_oci_passphrase_file"
+  _oci_sign_status="$?"
+  rm -f "$_oci_passphrase_file"
+  return "$_oci_sign_status"
 }
 
 # file  key  [section]
