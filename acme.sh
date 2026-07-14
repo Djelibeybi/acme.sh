@@ -1115,12 +1115,16 @@ _hmac() {
 _sign() {
   keyfile="$1"
   alg="$2"
+  passphrasefile="$3"
   if [ -z "$alg" ]; then
-    _usage "Usage: _sign keyfile hashalg"
+    _usage "Usage: _sign keyfile hashalg [passphrasefile]"
     return 1
   fi
 
   _sign_openssl="${ACME_OPENSSL_BIN:-openssl} dgst -sign $keyfile "
+  if [ "$passphrasefile" ]; then
+    _sign_openssl="$_sign_openssl -passin file:$passphrasefile "
+  fi
 
   if _isRSA "$keyfile" >/dev/null 2>&1; then
     $_sign_openssl -$alg | _base64
