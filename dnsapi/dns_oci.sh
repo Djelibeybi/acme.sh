@@ -99,10 +99,26 @@ _get_oci_zone() {
 
 }
 
+_oci_strip_quotes() {
+  printf "%s" "$1" | sed "s/^[\"']//; s/[\"']$//"
+}
+
+_oci_normalize_path() {
+  [ "$1" ] || return 0
+  _oci_path=$(_oci_strip_quotes "$1")
+
+  case "$_oci_path" in
+  [~]) printf "%s" "$HOME" ;;
+  [~]/*) printf "%s%s" "$HOME" "${_oci_path#?}" ;;
+  *) printf "%s" "$_oci_path" ;;
+  esac
+}
+
 _oci_config() {
 
   _DEFAULT_OCI_CLI_CONFIG_FILE="$HOME/.oci/config"
   OCI_CLI_CONFIG_FILE="${OCI_CLI_CONFIG_FILE:-$(_readaccountconf_mutable OCI_CLI_CONFIG_FILE)}"
+  OCI_CLI_CONFIG_FILE="$(_oci_normalize_path "$OCI_CLI_CONFIG_FILE")"
 
   if [ -z "$OCI_CLI_CONFIG_FILE" ]; then
     OCI_CLI_CONFIG_FILE="$_DEFAULT_OCI_CLI_CONFIG_FILE"
@@ -116,6 +132,10 @@ _oci_config() {
 
   _DEFAULT_OCI_CLI_PROFILE="DEFAULT"
   OCI_CLI_PROFILE="${OCI_CLI_PROFILE:-$(_readaccountconf_mutable OCI_CLI_PROFILE)}"
+  OCI_CLI_PROFILE="$(_oci_strip_quotes "$OCI_CLI_PROFILE")"
+  if [ -z "$OCI_CLI_PROFILE" ]; then
+    OCI_CLI_PROFILE="$_DEFAULT_OCI_CLI_PROFILE"
+  fi
   if [ "$_DEFAULT_OCI_CLI_PROFILE" != "$OCI_CLI_PROFILE" ]; then
     _saveaccountconf_mutable OCI_CLI_PROFILE "$OCI_CLI_PROFILE"
   else
@@ -172,6 +192,7 @@ _oci_config() {
   if [ -z "$OCI_CLI_KEY_FILE" ] && [ -f "$OCI_CLI_CONFIG_FILE" ]; then
     OCI_CLI_KEY_FILE=$(_readini "$OCI_CLI_CONFIG_FILE" key_file "$OCI_CLI_PROFILE")
   fi
+  OCI_CLI_KEY_FILE="$(_oci_normalize_path "$OCI_CLI_KEY_FILE")"
   if [ "$OCI_CLI_KEY" ]; then
     _saveaccountconf_mutable OCI_CLI_KEY "$OCI_CLI_KEY"
   elif [ "$OCI_CLI_KEY_FILE" ] && [ -f "$OCI_CLI_KEY_FILE" ]; then
